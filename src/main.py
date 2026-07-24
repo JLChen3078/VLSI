@@ -6,7 +6,6 @@ from parser.nets_parser import read_nets
 from parser.scl_parser import read_scl
 from parser.pl_parser import read_pl
 from data.circuit import Circuit
-from placement.initializer import random_initialize
 from objective.hpwl import total_hpwl
 from multilevel.placer import MultilevelPlacer
 from save_result import save_history
@@ -31,7 +30,7 @@ sys.stdout = Tee(log_file)
 if __name__ == "__main__":
     start_time = time.time()
     print("==============================")
-    print("VLSI Global Placement (Multilevel Nonsmooth)")
+    print("VLSI Global Placement (Nonsmooth Optimization - Paper Implementation)")
     print(f"Benchmark: {BENCHMARK_NAME}")
     print("==============================")
 
@@ -59,23 +58,23 @@ if __name__ == "__main__":
     read_pl(PL_FILE, circuit.cells, core_x, core_y)
     print("Terminals positioned from .pl file.")
 
-    random_initialize(circuit)
+    # ---------- 删除原来的随机初始化 ----------
+    # random_initialize(circuit)   # 不再需要，因为 placer 内部会做 QP 初始化
 
     hpwl_initial = total_hpwl(circuit)
-    # 以 ×10^6 显示
-    print(f"Initial HPWL: {hpwl_initial/1e6:.2f} ×10^6")
+    print(f"Initial HPWL (before placement): {hpwl_initial/1e6:.2f} ×10^6")
 
     placer = MultilevelPlacer(circuit,
-                              initial_bins=150,
-                              target_density=0.8,
-                              initial_step=STEP_SIZE,
-                              max_iter_outer=20,
-                              max_iter_inner=1000)
+                              initial_bins=INITIAL_BINS,
+                              target_density=TARGET_DENSITY,
+                              initial_step=INITIAL_STEP,
+                              max_iter_outer=MAX_OUTER_ITER,
+                              max_iter_inner=MAX_INNER_ITER)
     placer.place()
 
     save_placement(circuit, get_result_file("pl"))
     final_hpwl = total_hpwl(circuit)
-    save_history([hpwl_initial, final_hpwl], benchmark=BENCHMARK_NAME)   # 修改save_history支持benchmark
+    save_history([hpwl_initial, final_hpwl], benchmark=BENCHMARK_NAME)
 
     end_time = time.time()
     total_time = end_time - start_time

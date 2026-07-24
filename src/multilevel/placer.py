@@ -1,11 +1,14 @@
+# placer.py
 import math
 import random
 from optimizer.solver import optimize
 from multilevel.cluster import perform_clustering, create_leaf_nodes, ClusterNode
+from config import INITIAL_BINS, TARGET_DENSITY, INITIAL_STEP, MAX_OUTER_ITER, MAX_INNER_ITER, CLUSTER_RATIO
+from placement.initializer import quadratic_initialize_nodes  # 论文要求的QP初始化
 
 class MultilevelPlacer:
-    def __init__(self, circuit, initial_bins=150, target_density=0.8,
-                 initial_step=0.2, max_iter_outer=20, max_iter_inner=1000):
+    def __init__(self, circuit, initial_bins=INITIAL_BINS, target_density=TARGET_DENSITY,
+                 initial_step=INITIAL_STEP, max_iter_outer=MAX_OUTER_ITER, max_iter_inner=MAX_INNER_ITER):
         self.circuit = circuit
         self.initial_bins = initial_bins
         self.target_density = target_density
@@ -21,20 +24,18 @@ class MultilevelPlacer:
 
     def _cluster(self):
         num_movable = len(self.circuit.movable_cells)
-        current = self.initial_bins  # bin网格一维大小，bin总数 = current^2
-        target_clusters = current * current  # 论文：聚类目标簇数 = current^2
-
+        current = self.initial_bins
+        target_clusters = current * current
         nodes = create_leaf_nodes(self.circuit)
-        self.levels = [nodes]  # levels[0] 是最细层（原始单元）
+        self.levels = [nodes]  # 最细层
 
         if num_movable <= target_clusters:
             print(f"No clustering performed ({num_movable} cells <= target {target_clusters}).")
             return
 
-        # 逐层聚类，每层簇数约减少5倍，直到簇数 <= target_clusters
         level = 1
         while len(nodes) > target_clusters:
-            next_target = max(len(nodes) // 5, target_clusters)
+            next_target = max(len(nodes) // CLUSTER_RATIO, target_clusters)
             nodes = perform_clustering(nodes, self.circuit, next_target)
             self.levels.append(nodes)
             level += 1
@@ -48,24 +49,23 @@ class MultilevelPlacer:
         if not self.levels:
             return
 
-        # 从最粗层开始
+        # 最粗层节点
         coarse_nodes = self.levels[0]
-
-        # 最粗层用随机初始化（论文建议用无约束二次规划，这里先用随机）
-        if len(self.levels) > 1:
-            self._initialize_clusters(coarse_nodes)
+        # 使用无约束二次规划初始化（论文要求）
+        quadratic_initialize_nodes(coarse_nodes, self.circuit)
 
         for level_idx, nodes in enumerate(self.levels):
             is_finest = (level_idx == len(self.levels) - 1)
             print(f"\n--- Declustering level {level_idx}, clusters = {len(nodes)}, finest={is_finest} ---")
 
-            # bin网格：最粗层用initial_bins，每层约翻倍
+            # 动态网格细化：每层翻倍，但不超过 sqrt(cells)
             bin_scale = 2 ** level_idx
             num_bins = self.initial_bins * bin_scale
             max_bins = int(math.sqrt(len(self.circuit.movable_cells)))
             num_bins = min(num_bins, max_bins)
             num_bins = max(num_bins, 10)
 
+            # 构建临时电路并调用优化
             temp_circuit = self._build_temp_circuit(nodes)
             optimize(temp_circuit, temp_circuit.width, temp_circuit.height,
                      num_bins_x=num_bins, num_bins_y=num_bins,
@@ -74,13 +74,13 @@ class MultilevelPlacer:
                      max_iter_inner=self.max_iter_inner,
                      target_density=self.target_density)
 
-            # 回写位置
+            # 回写位置到当前层节点
             for node in nodes:
                 cell = temp_circuit.cells[node.name]
                 node.x = cell.x
                 node.y = cell.y
 
-            # 最细层：把位置写回原始cell
+            # 若为最细层，将位置写回原始cell
             if is_finest:
                 for node in nodes:
                     if len(node.cells) == 1:
@@ -88,19 +88,33 @@ class MultilevelPlacer:
                         cell.x = node.x
                         cell.y = node.y
             else:
-                # 非最细层：解聚展开，子簇继承父簇位置
+                # 非最细层：展开子节点，并加入扰动（避免重叠）
                 self._expand_clusters(nodes, self.levels[level_idx + 1])
 
-    def _initialize_clusters(self, nodes):
-        """随机初始化（可后续替换为二次规划）"""
-        width = self.circuit.width
-        height = self.circuit.height
-        for node in nodes:
-            size = math.sqrt(node.area)
-            x = random.uniform(size/2, width - size/2)
-            y = random.uniform(size/2, height - size/2)
-            node.x = x
-            node.y = y
+    def _expand_clusters(self, parent_nodes, child_nodes):
+        """
+        解聚：子节点继承父节点位置，并加入小的随机扰动，避免完全重叠。
+        论文中继承位置是必须的，但扰动是实际工程技巧。
+        """
+        pos_map = {node.name: (node.x, node.y) for node in parent_nodes}
+
+        def spread_child(child, cx, cy):
+            # 扰动半径与子节点面积平方根成正比，系数0.1可调
+            radius = math.sqrt(child.area / math.pi) * 0.1 if child.area > 0 else 0.1
+            angle = random.uniform(0, 2 * math.pi)
+            child.x = cx + radius * math.cos(angle)
+            child.y = cy + radius * math.sin(angle)
+            # 递归处理孙节点
+            for grandchild in child.children:
+                spread_child(grandchild, child.x, child.y)
+
+        for child in child_nodes:
+            if child.name in pos_map:
+                cx, cy = pos_map[child.name]
+                spread_child(child, cx, cy)
+            else:
+                # 如果子节点本身就是父节点之一（通常不会），则跳过
+                pass
 
     def _build_temp_circuit(self, nodes):
         from data.circuit import Circuit
@@ -111,17 +125,20 @@ class MultilevelPlacer:
         temp.set_size(self.circuit.width, self.circuit.height)
 
         for node in nodes:
+            # 使用面积平方根作为边长（假设正方形，仅为临时模型）
             size = math.sqrt(node.area)
             cell = Cell(node.name, size, size, terminal=False)
             cell.x = node.x
             cell.y = node.y
             temp.add_cell(cell)
 
+        # 建立单元到簇名的映射
         cell_to_node = {}
         for node in nodes:
             for cell in node.cells:
                 cell_to_node[cell.name] = node.name
 
+        # 为临时电路创建网（只保留连接不同簇的网）
         net_clusters = {}
         for net in self.circuit.nets.values():
             involved = set()
@@ -140,17 +157,3 @@ class MultilevelPlacer:
 
         temp.total_cell_area = sum(c.area for c in temp.movable_cells)
         return temp
-
-    def _expand_clusters(self, parent_nodes, child_nodes):
-        pos_map = {node.name: (node.x, node.y) for node in parent_nodes}
-
-        def set_pos_recursive(node):
-            if node.name in pos_map:
-                node.x, node.y = pos_map[node.name]
-            for child in node.children:
-                child.x = node.x
-                child.y = node.y
-                set_pos_recursive(child)
-
-        for child in child_nodes:
-            set_pos_recursive(child)
