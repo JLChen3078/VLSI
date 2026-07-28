@@ -1,222 +1,206 @@
+# multilevel/cluster.py
 import math
 import heapq
 from collections import defaultdict
 
 class ClusterNode:
-    """
-    代表一个节点，可以是原始单元或合并后的簇。
-    保存其包含的原始单元列表、面积、坐标以及子节点（用于解聚）。
-    """
-    def __init__(self, name, cells=None, area=0.0):
-        self.name = name
-        self.cells = cells if cells is not None else []  # 原始单元对象列表
+    __slots__ = ('id', 'cells', 'area', 'x', 'y', 'children')
+    def __init__(self, id, cells=None, area=0.0):
+        self.id = id
+        self.cells = cells if cells is not None else []
         self.area = area if area > 0 else sum(c.area for c in self.cells)
         self.x = 0.0
         self.y = 0.0
-        self.children = []  # 如果该节点是合并产生的，存储两个子节点（ClusterNode 对象）
+        self.children = []
 
     def __repr__(self):
-        return f"ClusterNode({self.name}, area={self.area}, #cells={len(self.cells)})"
+        return f"ClusterNode(id={self.id}, area={self.area:.2f}, #cells={len(self.cells)})"
+
+
+def create_leaf_nodes(circuit):
+    nodes = []
+    for idx, cell in enumerate(circuit.movable_cells):
+        node = ClusterNode(idx, cells=[cell], area=cell.area)
+        node.x = cell.x
+        node.y = cell.y
+        nodes.append(node)
+    return nodes
 
 
 def perform_clustering(nodes, circuit, target_num_clusters):
-    """
-    基于修改的最佳选择聚类算法，增量更新 E 和 D。
-    时间复杂度 O(合并次数 × 相关网数 × 平均引脚²)
-    """
-    # 统一转为字典 {name: ClusterNode}
-    if isinstance(nodes, dict):
-        node_dict = nodes
-    else:
-        node_dict = {node.name: node for node in nodes}
+    if len(nodes) <= target_num_clusters:
+        return nodes
 
-    if len(node_dict) <= target_num_clusters:
-        return list(node_dict.values())
+    cell_to_node = {}
+    for node in nodes:
+        for cell in node.cells:
+            cell_to_node[cell.name] = node.id
 
-    # ---------- 预处理 ----------
-    # 1. 建立单元名到其所在网对象列表的映射
     cell_to_nets = defaultdict(list)
     for net in circuit.nets.values():
         for cell, _, _ in net.pins:
             cell_to_nets[cell.name].append(net)
 
-    # 2. 辅助：获取网涉及的当前节点名集合（去重）
-    def get_net_nodes(net, cell_to_node):
-        nodes_set = set()
-        for cell, _, _ in net.pins:
-            if cell.name in cell_to_node:
-                nodes_set.add(cell_to_node[cell.name])
-        return nodes_set
+    active = {node.id for node in nodes}
+    node_map = {node.id: node for node in nodes}
 
-    # 3. 初始化映射：单元 -> 节点名
-    def build_cell_to_node(nodes_dict):
-        mapping = {}
-        for name, node in nodes_dict.items():
-            for cell in node.cells:
-                mapping[cell.name] = name
-        return mapping
-
-    cell_to_node = build_cell_to_node(node_dict)
-
-    # 4. 初始化 E 和 D
-    E = {name: 0 for name in node_dict}      # 外部度
-    D = defaultdict(int)                     # (name1, name2) -> 连接度
-
-    # 同时记录每个网当前涉及的节点集，用于增量更新
-    net_contrib = {}  # net_name -> set of node names
+    E = defaultdict(int)
+    D = defaultdict(int)
+    net_contrib = {}
 
     for net in circuit.nets.values():
-        involved = get_net_nodes(net, cell_to_node)
+        involved = set()
+        for cell, _, _ in net.pins:
+            nid = cell_to_node.get(cell.name)
+            if nid is not None:
+                involved.add(nid)
         if len(involved) <= 1:
             continue
         net_contrib[net.name] = involved
-        for name in involved:
-            E[name] += 1
-        sorted_names = sorted(involved)
-        for i in range(len(sorted_names)):
-            for j in range(i+1, len(sorted_names)):
-                key = (sorted_names[i], sorted_names[j])
-                D[key] += 1
+        for nid in involved:
+            E[nid] += 1
+        sorted_ids = sorted(involved)
+        for i in range(len(sorted_ids)):
+            for j in range(i+1, len(sorted_ids)):
+                D[(sorted_ids[i], sorted_ids[j])] += 1
 
-    # ---------- 辅助函数 ----------
-    def clustering_score(j, k, E, D, nodes_dict):
-        """计算两个节点的聚类分数，公式 (19)"""
-        if j == k:
+    def clustering_score(a, b):
+        if a == b:
             return -float('inf')
-        a_j = nodes_dict[j].area
-        a_k = nodes_dict[k].area
-        if a_j == 0 or a_k == 0:
+        a_obj = node_map.get(a)
+        b_obj = node_map.get(b)
+        if a_obj is None or b_obj is None:
             return -float('inf')
-        A_j = 1.0 / a_j
-        A_k = 1.0 / a_k
-        key = (j, k) if j < k else (k, j)
-        D_jk = D.get(key, 0)
-        if D_jk == 0:
+        A_a = 1.0 / a_obj.area if a_obj.area > 0 else 0.0
+        A_b = 1.0 / b_obj.area if b_obj.area > 0 else 0.0
+        if A_a == 0.0 or A_b == 0.0:
             return -float('inf')
-        E_j = E.get(j, 0)
-        E_k = E.get(k, 0)
-        denom_j = E_j - D_jk
-        denom_k = E_k - D_jk
+        key = (a, b) if a < b else (b, a)
+        D_ab = D.get(key, 0)
+        if D_ab == 0:
+            return -float('inf')
+        E_a = E.get(a, 0)
+        E_b = E.get(b, 0)
+        denom_a = E_a - D_ab
+        denom_b = E_b - D_ab
         score = 0.0
-        if denom_j > 0:
-            score += A_j * D_jk / denom_j
-        elif denom_j == 0:
-            score += float('inf')
-        if denom_k > 0:
-            score += A_k * D_jk / denom_k
-        elif denom_k == 0:
-            score += float('inf')
+        if denom_a > 0:
+            score += A_a * D_ab / denom_a
+        elif denom_a == 0:
+            score = float('inf')
+        if denom_b > 0:
+            score += A_b * D_ab / denom_b
+        elif denom_b == 0:
+            score = float('inf')
         return score
 
-    # 初始化堆：只推入 D>0 的簇对
+    # 初始化堆：推入所有 D>0 的节点对
     heap = []
-    version = 0
     for (a, b), d in D.items():
-        if d > 0:
-            score = clustering_score(a, b, E, D, node_dict)
+        if d > 0 and a in active and b in active:
+            score = clustering_score(a, b)
             if score > -float('inf'):
-                heapq.heappush(heap, (-score, version, a, b))
+                heapq.heappush(heap, (-score, a, b))
 
-    # ---------- 主合并循环 ----------
-    while len(node_dict) > target_num_clusters:
-        # 弹出当前最大分数
-        neg_score, ver, a, b = heapq.heappop(heap)
-        if a not in node_dict or b not in node_dict:
-            continue
-        # 验证分数是否过期（此处跳过验证，因为即使过期，后续合并时也会因为节点不存在而跳过）
-        # 但为了准确，我们简单验证：
-        current_score = clustering_score(a, b, E, D, node_dict)
-        if abs(-neg_score - current_score) > 1e-9:
-            heapq.heappush(heap, (-current_score, version+1, a, b))
-            version += 1
-            continue
+    next_id = max(active) + 1
+    import time
+    start_time = time.time()
 
-        # ---------- 合并 a 和 b ----------
-        new_name = f"cluster_{a}_{b}"
-        new_cells = node_dict[a].cells + node_dict[b].cells
-        new_area = node_dict[a].area + node_dict[b].area
-        new_node = ClusterNode(new_name, new_cells, new_area)
-        new_node.children = [node_dict[a], node_dict[b]]
+    while len(active) > target_num_clusters:
+        # 若堆为空，强制合并两个面积最小的节点
+        if not heap:
+            # 从 active 中选取面积最小的两个节点
+            sorted_active = sorted(active, key=lambda x: node_map[x].area)
+            a, b = sorted_active[0], sorted_active[1] if len(sorted_active) > 1 else sorted_active[0]
+            # 直接合并（即使 D=0）
+        else:
+            # 弹出并验证分数
+            neg_score, a, b = heapq.heappop(heap)
+            if a not in active or b not in active:
+                continue
+            # 重新计算当前分数，若不一致则重新推入
+            current_score = clustering_score(a, b)
+            if abs(-neg_score - current_score) > 1e-9:
+                if current_score > -float('inf'):
+                    heapq.heappush(heap, (-current_score, a, b))
+                continue
 
-        # 收集所有与 a 或 b 相关的网（通过它们的单元）
+        # ----- 合并 a 和 b -----
+        new_id = next_id
+        next_id += 1
+        node_a = node_map[a]
+        node_b = node_map[b]
+        new_cells = node_a.cells + node_b.cells
+        new_area = node_a.area + node_b.area
+        new_node = ClusterNode(new_id, new_cells, new_area)
+        new_node.children = [node_a, node_b]
+        new_node.x = (node_a.x * node_a.area + node_b.x * node_b.area) / new_area
+        new_node.y = (node_a.y * node_a.area + node_b.y * node_b.area) / new_area
+
+        # 受影响的网
         affected_nets = set()
-        for cell in node_dict[a].cells:
+        for cell in node_a.cells:
             affected_nets.update(cell_to_nets[cell.name])
-        for cell in node_dict[b].cells:
+        for cell in node_b.cells:
             affected_nets.update(cell_to_nets[cell.name])
 
         # ---------- 增量更新 E 和 D ----------
-        # 1. 减去受影响的网对 E 和 D 的旧贡献
         for net in affected_nets:
-            involved = net_contrib.get(net.name)
-            if involved is None or len(involved) <= 1:
+            old_involved = net_contrib.get(net.name)
+            if old_involved is None or len(old_involved) <= 1:
                 continue
-            # 减去外部度
-            for name in involved:
-                E[name] -= 1
-            # 减去节点对连接度
-            sorted_names = sorted(involved)
-            for i in range(len(sorted_names)):
-                for j in range(i+1, len(sorted_names)):
-                    key = (sorted_names[i], sorted_names[j])
-                    D[key] -= 1
-                    if D[key] == 0:
-                        del D[key]
 
-        # 2. 删除旧节点，加入新节点
-        del node_dict[a]
-        del node_dict[b]
-        node_dict[new_name] = new_node
+            old_set = set(old_involved)   # 旧集合副本
+            # 更新集合
+            old_involved.discard(a)
+            old_involved.discard(b)
+            old_involved.add(new_id)
+            involved = old_involved
 
-        # 更新 cell_to_node 映射（只更新 a 和 b 中的单元）
-        for cell in new_node.cells:
-            cell_to_node[cell.name] = new_name
+            # 减去旧贡献
+            if len(old_set) > 1:
+                for nid in old_set:
+                    E[nid] -= 1
+                    if E[nid] == 0:
+                        del E[nid]
+                sorted_old = sorted(old_set)
+                for i in range(len(sorted_old)):
+                    for j in range(i+1, len(sorted_old)):
+                        key = (sorted_old[i], sorted_old[j])
+                        D[key] -= 1
+                        if D[key] == 0:
+                            del D[key]
 
-        # 3. 重新计算受影响的网的新贡献
-        for net in affected_nets:
-            involved = get_net_nodes(net, cell_to_node)
-            if len(involved) <= 1:
-                net_contrib[net.name] = set()
-                continue
-            net_contrib[net.name] = involved
-            for name in involved:
-                E[name] = E.get(name, 0) + 1
-            sorted_names = sorted(involved)
-            for i in range(len(sorted_names)):
-                for j in range(i+1, len(sorted_names)):
-                    key = (sorted_names[i], sorted_names[j])
-                    D[key] = D.get(key, 0) + 1
+            # 加上新贡献
+            if len(involved) > 1:
+                for nid in involved:
+                    E[nid] += 1
+                sorted_new = sorted(involved)
+                for i in range(len(sorted_new)):
+                    for j in range(i+1, len(sorted_new)):
+                        key = (sorted_new[i], sorted_new[j])
+                        D[key] += 1
+                        # 若键包含新节点，推入堆
+                        if sorted_new[i] == new_id or sorted_new[j] == new_id:
+                            score = clustering_score(sorted_new[i], sorted_new[j])
+                            if score > -float('inf'):
+                                heapq.heappush(heap, (-score, sorted_new[i], sorted_new[j]))
 
-        # ---------- 更新堆 ----------
-        # 新节点与其它有连接的节点对推入堆
-        for other in node_dict:
-            if other == new_name:
-                continue
-            key = (new_name, other) if new_name < other else (other, new_name)
-            if D.get(key, 0) > 0:
-                score = clustering_score(new_name, other, E, D, node_dict)
-                if score > -float('inf'):
-                    heapq.heappush(heap, (-score, version+1, new_name, other))
-        # 堆中涉及 a 或 b 的条目会在后续被跳过，因为我们检查节点是否存在
-        version += 1
+        # 移除旧节点
+        active.remove(a)
+        active.remove(b)
+        del node_map[a]
+        del node_map[b]
+        active.add(new_id)
+        node_map[new_id] = new_node
 
-        # 打印进度
-        if len(node_dict) % 5000 == 0:
-            print(f"  Clustering... current nodes: {len(node_dict)}")
+        # 更新 cell_to_node
+        for cell in new_cells:
+            cell_to_node[cell.name] = new_id
 
-    # 返回聚类后的节点列表
-    return list(node_dict.values())
+        if len(active) % 5000 == 0:
+            elapsed = time.time() - start_time
+            print(f"  Clustering... remaining {len(active)} nodes, elapsed {elapsed:.1f}s")
 
-
-def create_leaf_nodes(circuit):
-    """
-    从电路的可移动单元创建叶子节点（每个单元作为一个独立节点）。
-    返回 list[ClusterNode]
-    """
-    nodes = []
-    for cell in circuit.movable_cells:
-        node = ClusterNode(cell.name, cells=[cell], area=cell.area)
-        node.x = cell.x
-        node.y = cell.y
-        nodes.append(node)
-    return nodes
+    result = [node_map[nid] for nid in sorted(active)]
+    return result

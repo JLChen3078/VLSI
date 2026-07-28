@@ -1,0 +1,60 @@
+VLSI_Placement/
+│
+├── config.py                     # 全局参数配置（论文关键参数）
+├── main.py                       # 入口脚本（调度全流程）
+├── save_placement.py             # 输出 .pl 文件
+├── save_result.py                # 输出 HPWL 曲线和 CSV
+├── save_metadata.py              # 输出运行元数据（JSON）
+│
+├── benchmark/
+│   ├── adaptec1/
+│   │    ├── adaptec1.aux
+│   │    ├── adaptec1.nets
+│   │    ├── adaptec1.nodes
+│   │    ├── adaptec1.pl
+│   │    ├── adaptec1.scl
+│   │    └── adaptec1.wts
+│   ├── adaptec2/
+│   ├── adaptec3/
+│   ├── adaptec4/
+│   ├── bigblue1/
+│   ├── bigblue2/
+│   ├── bigblue3/
+│   └── bigblue4/
+│
+├── log/
+│
+├── result/    
+│
+├── scr/
+│   ├── data/                         # 数据结构层
+│   │   ├── circuit.py                # 电路类（含 cells, nets, movable, terminals）
+│   │   ├── cell.py                   # 单元类（宽、高、坐标、面积）
+│   │   └── net.py                    # 网类（含 pins 列表）
+│   │
+│   ├── parser/                       # 文件解析层（输入）
+│   │   ├── nodes_parser.py           # 解析 .nodes（单元信息）
+│   │   ├── nets_parser.py            # 解析 .nets（网表连接）
+│   │   ├── scl_parser.py             # 解析 .scl（芯片尺寸、行信息）
+│   │   └── pl_parser.py              # 解析 .pl（预置单元坐标）
+│   │
+│   ├── objective/                    # 目标函数与度量
+│   │   ├── hpwl.py                   # HPWL 计算（精确的 l1-norm 线长）
+│   │   └── density.py                # 密度网格计算（精确重叠面积）
+│   │
+│   ├── optimizer/                    # 优化算法核心（论文算法主体）
+│   │   ├── gradient.py               # HPWL 次梯度（l1-norm 精确次梯度）
+│   │   ├── density_gradient.py       # 密度惩罚次梯度（精确重叠导数 + 随机子梯度）
+│   │   ├── total_gradient.py         # 总梯度 = wire_grad + λ * density_grad
+│   │   └── solver.py                 # Polak-Ribière 共轭次梯度法主循环
+│   │
+│   ├── placement/                    # 放置流程模块
+│   │   └── initializer.py            # 粗层初始化（无约束二次规划，严格符合论文）
+│   │
+│   └── multilevel/                   # 多层级框架（聚类与解聚）
+│        ├── cluster.py                # 修改的最佳选择聚类（公式19） + 增量更新E/D
+│        └── placer.py                 # 多层级调度器（聚类→QP初始化→逐层解聚优化）
+│
+├── vlsi_env/
+│
+│ 

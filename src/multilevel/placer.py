@@ -1,33 +1,49 @@
-# placer.py
+# multilevel/placer.py
 import math
 import random
-from optimizer.solver import optimize
-from multilevel.cluster import perform_clustering, create_leaf_nodes, ClusterNode
-from config import INITIAL_BINS, TARGET_DENSITY, INITIAL_STEP, MAX_OUTER_ITER, MAX_INNER_ITER, CLUSTER_RATIO
-from placement.initializer import quadratic_initialize_nodes  # 论文要求的QP初始化
+from tqdm import tqdm
+
+from optimizer.solver import solve
+from multilevel.cluster import perform_clustering, create_leaf_nodes
+from data.bin_grid import BinGrid
+from data.circuit import Circuit
+from data.cell import Cell
+from data.net import Net
+from placement.initializer import quadratic_initialize_nodes
+from legalization.lookahead_legalize import lookahead_legalize
+from legalization.macro_shifting import macro_shifting
+from legalization.whitespace_alloc import whitespace_alloc
+import config
 
 class MultilevelPlacer:
-    def __init__(self, circuit, initial_bins=INITIAL_BINS, target_density=TARGET_DENSITY,
-                 initial_step=INITIAL_STEP, max_iter_outer=MAX_OUTER_ITER, max_iter_inner=MAX_INNER_ITER):
+    def __init__(self, circuit):
         self.circuit = circuit
-        self.initial_bins = initial_bins
-        self.target_density = target_density
-        self.initial_step = initial_step
-        self.max_iter_outer = max_iter_outer
-        self.max_iter_inner = max_iter_inner
-        self.levels = []  # 存储每层的节点列表（从粗到细）
+        self.levels = []
 
     def place(self):
+        hpwl_history = []
+        initial_hpwl = self._compute_hpwl()
+        hpwl_history.append(initial_hpwl)
+
         self._cluster()
-        self._decluster()
-        return self.circuit
+        self._decluster(hpwl_history)
+
+        lookahead_legalize(self.circuit, self.circuit.rows)
+        final_hpwl = self._compute_hpwl()
+        hpwl_history.append(final_hpwl)
+
+        return hpwl_history
+
+    def _compute_hpwl(self):
+        from objective.hpwl import total_hpwl
+        return total_hpwl(self.circuit)
 
     def _cluster(self):
         num_movable = len(self.circuit.movable_cells)
-        current = self.initial_bins
+        current = config.INITIAL_BINS
         target_clusters = current * current
         nodes = create_leaf_nodes(self.circuit)
-        self.levels = [nodes]  # 最细层
+        self.levels = [nodes]
 
         if num_movable <= target_clusters:
             print(f"No clustering performed ({num_movable} cells <= target {target_clusters}).")
@@ -35,110 +51,120 @@ class MultilevelPlacer:
 
         level = 1
         while len(nodes) > target_clusters:
-            next_target = max(len(nodes) // CLUSTER_RATIO, target_clusters)
+            next_target = max(len(nodes) // config.CLUSTER_RATIO, target_clusters)
             nodes = perform_clustering(nodes, self.circuit, next_target)
             self.levels.append(nodes)
             level += 1
             print(f"  Level {level}: {len(nodes)} clusters (target was {next_target})")
 
-        # 反转：levels[0] 为最粗层，levels[-1] 为最细层
         self.levels = list(reversed(self.levels))
         print(f"Clustering done. Levels: {len(self.levels)} (coarsest: {len(self.levels[0])}, finest: {len(self.levels[-1])})")
 
-    def _decluster(self):
+    def _decluster(self, hpwl_history):
         if not self.levels:
             return
 
-        # 最粗层节点
         coarse_nodes = self.levels[0]
-        # 使用无约束二次规划初始化（论文要求）
         quadratic_initialize_nodes(coarse_nodes, self.circuit)
 
-        for level_idx, nodes in enumerate(self.levels):
-            is_finest = (level_idx == len(self.levels) - 1)
-            print(f"\n--- Declustering level {level_idx}, clusters = {len(nodes)}, finest={is_finest} ---")
+        for node in coarse_nodes:
+            radius = math.sqrt(node.area) * 0.05 if node.area > 0 else 0.1
+            angle = random.uniform(0, 2 * math.pi)
+            node.x += radius * math.cos(angle)
+            node.y += radius * math.sin(angle)
+            node.x = max(self.circuit.core_x, min(self.circuit.core_x + self.circuit.core_width, node.x))
+            node.y = max(self.circuit.core_y, min(self.circuit.core_y + self.circuit.core_height, node.y))
 
-            # 动态网格细化：每层翻倍，但不超过 sqrt(cells)
-            bin_scale = 2 ** level_idx
-            num_bins = self.initial_bins * bin_scale
-            max_bins = int(math.sqrt(len(self.circuit.movable_cells)))
-            num_bins = min(num_bins, max_bins)
-            num_bins = max(num_bins, 10)
+        total_levels = len(self.levels)
+        with tqdm(total=total_levels, desc="Declustering levels", unit="level") as pbar:
+            for level_idx, nodes in enumerate(self.levels):
+                is_finest = (level_idx == total_levels - 1)
+                pbar.set_description(f"Level {level_idx} ({len(nodes)} nodes)")
+                pbar.update(0)
 
-            # 构建临时电路并调用优化
-            temp_circuit = self._build_temp_circuit(nodes)
-            optimize(temp_circuit, temp_circuit.width, temp_circuit.height,
-                     num_bins_x=num_bins, num_bins_y=num_bins,
-                     initial_step=self.initial_step,
-                     max_iter_outer=self.max_iter_outer,
-                     max_iter_inner=self.max_iter_inner,
-                     target_density=self.target_density)
+                print(f"\n--- Declustering level {level_idx}, clusters = {len(nodes)}, finest={is_finest} ---")
 
-            # 回写位置到当前层节点
-            for node in nodes:
-                cell = temp_circuit.cells[node.name]
-                node.x = cell.x
-                node.y = cell.y
+                bin_scale = 2 ** level_idx
+                num_bins = config.INITIAL_BINS * bin_scale
+                max_bins = int(math.sqrt(len(self.circuit.movable_cells)))
+                num_bins = min(num_bins, max_bins)
+                num_bins = max(num_bins, 10)
 
-            # 若为最细层，将位置写回原始cell
-            if is_finest:
+                temp_circuit = self._build_temp_circuit(nodes)
+
+                bin_grid = BinGrid(
+                    self.circuit.core_x, self.circuit.core_y,
+                    self.circuit.core_width, self.circuit.core_height,
+                    num_bins, num_bins
+                )
+                bin_grid.target_density = self.circuit.target_density
+
+                solve(temp_circuit, bin_grid, config)
+
+                # 回写位置：使用 str(node.id) 作为键
                 for node in nodes:
-                    if len(node.cells) == 1:
-                        cell = node.cells[0]
-                        cell.x = node.x
-                        cell.y = node.y
-            else:
-                # 非最细层：展开子节点，并加入扰动（避免重叠）
-                self._expand_clusters(nodes, self.levels[level_idx + 1])
+                    cell = temp_circuit.cells[str(node.id)]   # 修改点
+                    node.x = cell.x
+                    node.y = cell.y
+
+                if is_finest:
+                    for node in nodes:
+                        if len(node.cells) == 1:
+                            cell = node.cells[0]
+                            cell.x = node.x
+                            cell.y = node.y
+                    lookahead_legalize(self.circuit, self.circuit.rows)
+                    hpwl = self._compute_hpwl()
+                    hpwl_history.append(hpwl)
+                else:
+                    macro_shifting(temp_circuit)
+                    whitespace_alloc(temp_circuit)
+                    self._expand_clusters(nodes, self.levels[level_idx + 1])
+
+                pbar.update(1)
 
     def _expand_clusters(self, parent_nodes, child_nodes):
-        """
-        解聚：子节点继承父节点位置，并加入小的随机扰动，避免完全重叠。
-        论文中继承位置是必须的，但扰动是实际工程技巧。
-        """
-        pos_map = {node.name: (node.x, node.y) for node in parent_nodes}
-
-        def spread_child(child, cx, cy):
-            # 扰动半径与子节点面积平方根成正比，系数0.1可调
-            radius = math.sqrt(child.area / math.pi) * 0.1 if child.area > 0 else 0.1
-            angle = random.uniform(0, 2 * math.pi)
-            child.x = cx + radius * math.cos(angle)
-            child.y = cy + radius * math.sin(angle)
-            # 递归处理孙节点
-            for grandchild in child.children:
-                spread_child(grandchild, child.x, child.y)
+        pos_map = {node.id: (node.x, node.y) for node in parent_nodes}
 
         for child in child_nodes:
-            if child.name in pos_map:
-                cx, cy = pos_map[child.name]
-                spread_child(child, cx, cy)
-            else:
-                # 如果子节点本身就是父节点之一（通常不会），则跳过
-                pass
+            if child.id in pos_map:
+                cx, cy = pos_map[child.id]
+                stack = [(child, cx, cy)]
+                while stack:
+                    node, px, py = stack.pop()
+                    if node.id in pos_map:
+                        node.x, node.y = pos_map[node.id]
+                    else:
+                        radius = math.sqrt(node.area / math.pi) * 0.1 if node.area > 0 else 0.1
+                        angle = random.uniform(0, 2 * math.pi)
+                        node.x = px + radius * math.cos(angle)
+                        node.y = py + radius * math.sin(angle)
+                        node.x = max(self.circuit.core_x, min(self.circuit.core_x + self.circuit.core_width, node.x))
+                        node.y = max(self.circuit.core_y, min(self.circuit.core_y + self.circuit.core_height, node.y))
+                    for child_node in node.children:
+                        stack.append((child_node, node.x, node.y))
 
     def _build_temp_circuit(self, nodes):
-        from data.circuit import Circuit
-        from data.cell import Cell
-        from data.net import Net
-
         temp = Circuit()
         temp.set_size(self.circuit.width, self.circuit.height)
+        temp.set_core(self.circuit.core_x, self.circuit.core_y,
+                      self.circuit.core_width, self.circuit.core_height)
+        temp.target_density = self.circuit.target_density
 
+        # 创建虚拟 Cell，使用 str(node.id) 作为名称
         for node in nodes:
-            # 使用面积平方根作为边长（假设正方形，仅为临时模型）
             size = math.sqrt(node.area)
-            cell = Cell(node.name, size, size, terminal=False)
+            cell = Cell(str(node.id), size, size, terminal=False)   # 修改点
             cell.x = node.x
             cell.y = node.y
             temp.add_cell(cell)
 
-        # 建立单元到簇名的映射
+        # 建立原始单元到节点字符串名的映射
         cell_to_node = {}
         for node in nodes:
             for cell in node.cells:
-                cell_to_node[cell.name] = node.name
+                cell_to_node[cell.name] = str(node.id)              # 修改点
 
-        # 为临时电路创建网（只保留连接不同簇的网）
         net_clusters = {}
         for net in self.circuit.nets.values():
             involved = set()
@@ -151,7 +177,7 @@ class MultilevelPlacer:
         for netname, node_set in net_clusters.items():
             temp_net = Net(f"temp_{netname}")
             for nodename in node_set:
-                cell = temp.cells[nodename]
+                cell = temp.cells[nodename]                         # 键是字符串
                 temp_net.add_pin(cell, 0.0, 0.0)
             temp.add_net(temp_net)
 

@@ -1,84 +1,134 @@
-import re
+# scl_parser.py
+"""
+解析 ISPD Bookshelf 格式 .scl 文件(芯片行/site信息)。
 
-def read_scl(filename):
-    rows = []
-    chip_width = 0
-    chip_height = 0
-    core_min_x = None
-    core_min_y = None
-    core_max_x = None
-    core_max_y = None
+文件格式(以adaptec1.scl为例):
+    NumRows : 890
 
-    current_row = {}
-    site_width = 1
+    CoreRow Horizontal
+      Coordinate    :   459
+      Height        :   12
+      Sitewidth     :    1
+      Sitespacing   :    1
+      Siteorient    :    1
+      Sitesymmetry  :    1
+      SubrowOrigin  :    459	NumSites  :  10692
+    End
 
-    with open(filename, "r") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#"):
+每个CoreRow描述一行(row)：Coordinate是行的y坐标(下边界)，Height是行高，
+SubrowOrigin是行的x起点，NumSites*Sitespacing是行宽。
+
+core区域(整个可布局区域)由所有行的并集包围盒确定，parse_scl()解析完全部行后
+自动计算 core_x/core_y/core_width/core_height 并写入 circuit。
+"""
+
+
+class Row:
+    """一行(placement row)的几何/site信息，供legalization阶段使用。"""
+
+    def __init__(self, coordinate, height, sitewidth, sitespacing,
+                 siteorient, sitesymmetry, subrow_origin, num_sites):
+        self.coordinate = coordinate
+        self.height = height
+        self.sitewidth = sitewidth
+        self.sitespacing = sitespacing
+        self.siteorient = siteorient
+        self.sitesymmetry = sitesymmetry
+        self.subrow_origin = subrow_origin
+        self.num_sites = num_sites
+
+    @property
+    def x_start(self):
+        return self.subrow_origin
+
+    @property
+    def x_end(self):
+        return self.subrow_origin + self.num_sites * self.sitespacing
+
+    @property
+    def y_start(self):
+        return self.coordinate
+
+    @property
+    def y_end(self):
+        return self.coordinate + self.height
+
+    def __repr__(self):
+        return f"Row(y=[{self.y_start},{self.y_end}], x=[{self.x_start},{self.x_end}])"
+
+
+def parse_scl(filepath, circuit):
+    """
+    解析.scl文件，把每一行(Row)加入circuit.rows，并根据所有行的
+    并集包围盒设置circuit的core区域。
+    """
+    num_rows_declared = None
+
+    coordinate = height = sitewidth = sitespacing = None
+    siteorient = sitesymmetry = subrow_origin = num_sites = None
+    in_row = False
+
+    with open(filepath, "r") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+
+            if not line or line.startswith("#") or line.startswith("UCLA"):
+                continue
+
+            if line.startswith("NumRows"):
+                num_rows_declared = int(line.split(":", 1)[1].strip())
                 continue
 
             if line.startswith("CoreRow"):
-                current_row = {}
+                in_row = True
+                coordinate = height = sitewidth = sitespacing = None
+                siteorient = sitesymmetry = subrow_origin = num_sites = None
                 continue
 
-            if "Coordinate" in line:
-                parts = line.split(":")
-                if len(parts) >= 2:
-                    y = int(parts[1].strip())
-                    current_row["y"] = y
-                    if core_min_y is None or y < core_min_y:
-                        core_min_y = y
+            if not in_row:
                 continue
 
-            if "Height" in line:
-                parts = line.split(":")
-                if len(parts) >= 2:
-                    h = int(parts[1].strip())
-                    current_row["height"] = h
+            if line.startswith("End"):
+                row = Row(coordinate, height, sitewidth, sitespacing,
+                          siteorient, sitesymmetry, subrow_origin, num_sites)
+                circuit.add_row(row)
+                in_row = False
                 continue
 
-            if "Sitewidth" in line:
-                parts = line.split(":")
-                if len(parts) >= 2:
-                    site_width = int(parts[1].strip())
-                continue
+            if line.startswith("Coordinate"):
+                coordinate = float(line.split(":", 1)[1].strip())
+            elif line.startswith("Height"):
+                height = float(line.split(":", 1)[1].strip())
+            elif line.startswith("Sitewidth"):
+                sitewidth = float(line.split(":", 1)[1].strip())
+            elif line.startswith("Sitespacing"):
+                sitespacing = float(line.split(":", 1)[1].strip())
+            elif line.startswith("Siteorient"):
+                siteorient = line.split(":", 1)[1].strip()
+            elif line.startswith("Sitesymmetry"):
+                sitesymmetry = line.split(":", 1)[1].strip()
+            elif line.startswith("SubrowOrigin"):
+                # 该行同时包含 SubrowOrigin 和 NumSites 两个字段:
+                # "SubrowOrigin  :    459    NumSites  :  10692"
+                after_colon = line.split(":", 1)[1]
+                if "NumSites" in after_colon:
+                    origin_part, sites_part = after_colon.split("NumSites")
+                    subrow_origin = float(origin_part.strip())
+                    num_sites = int(sites_part.split(":", 1)[1].strip())
+                else:
+                    subrow_origin = float(after_colon.strip())
 
-            if "SubrowOrigin" in line:
-                match = re.search(r'SubrowOrigin\s*:\s*(\d+)\s+NumSites\s*:\s*(\d+)', line)
-                if match:
-                    x = int(match.group(1))
-                    num_sites = int(match.group(2))
-                    width = num_sites * site_width
-                    row = {
-                        "y": current_row.get("y", 0),
-                        "height": current_row.get("height", 0),
-                        "x": x,
-                        "width": width
-                    }
-                    rows.append(row)
-                    chip_width = max(chip_width, width)
-                    if core_min_x is None or x < core_min_x:
-                        core_min_x = x
-                    if core_max_x is None or x + width > core_max_x:
-                        core_max_x = x + width
-                    y = row["y"]
-                    h = row["height"]
-                    if core_min_y is None or y < core_min_y:
-                        core_min_y = y
-                    if core_max_y is None or y + h > core_max_y:
-                        core_max_y = y + h
-                continue
+    if num_rows_declared is not None and len(circuit.rows) != num_rows_declared:
+        print(f"[WARN] scl_parser: parsed {len(circuit.rows)} rows, "
+              f"but header declares NumRows={num_rows_declared}")
 
-    if rows:
-        chip_height = core_max_y - core_min_y if core_max_y is not None and core_min_y is not None else 0
+    if circuit.rows:
+        core_x = min(r.x_start for r in circuit.rows)
+        core_x_max = max(r.x_end for r in circuit.rows)
+        core_y = min(r.y_start for r in circuit.rows)
+        core_y_max = max(r.y_end for r in circuit.rows)
+        circuit.set_core(core_x, core_y, core_x_max - core_x, core_y_max - core_y)
+    else:
+        print("[WARN] scl_parser: no rows parsed, core region not set")
 
-    return {
-        "width": chip_width,
-        "height": chip_height,
-        "rows": rows,
-        "core_min_x": core_min_x if core_min_x is not None else 0,
-        "core_min_y": core_min_y if core_min_y is not None else 0,
-        "core_max_x": core_max_x,
-        "core_max_y": core_max_y,
-    }
+    return circuit.rows

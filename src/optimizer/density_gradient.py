@@ -1,102 +1,135 @@
-import math
-import random
+# optimizer/density_gradient.py
+"""
+密度惩罚项对可移动 cell 位置的次梯度（Numba 加速版）。
+"""
+import numpy as np
+from numba import njit, prange
 
-def density_gradient(circuit, grid):
+@njit(parallel=True,cache=True, fastmath=True)
+def compute_density_gradient_numba(cell_xs, cell_ys, cell_ws, cell_hs,
+                                   bin_centers_x, bin_centers_y,
+                                   bin_w, bin_h, num_bins_x, num_bins_y,
+                                   core_x, core_y,
+                                   density_overflow, lambda_val):
     """
-    计算密度惩罚项对每个 movable cell 的梯度（子梯度）
-    返回字典 {cell_name: (gx, gy)}
+    计算每个 cell 的梯度贡献。
+    返回 gx, gy (numpy arrays)
     """
-    grad = {cell.name: [0.0, 0.0] for cell in circuit.movable_cells}
-    target = grid.target_density * grid.bin_area
+    n = len(cell_xs)
+    gx = np.zeros(n, dtype=np.float64)
+    gy = np.zeros(n, dtype=np.float64)
 
-    # 预先计算每个 bin 的过剩量
-    excess = [[0.0 for _ in range(grid.num_y)] for _ in range(grid.num_x)]
-    for i in range(grid.num_x):
-        for j in range(grid.num_y):
-            e = grid.density[i][j] - target
-            excess[i][j] = e if e > 0 else 0.0
+    for idx in prange(n):
+        cx = cell_xs[idx]
+        cy = cell_ys[idx]
+        cw = cell_ws[idx]
+        ch = cell_hs[idx]
 
-    for cell in circuit.movable_cells:
-        cx, cy = cell.x, cell.y
-        half_w = cell.width / 2.0
-        half_h = cell.height / 2.0
-        left = cx - half_w
-        right = cx + half_w
-        bottom = cy - half_h
-        top = cy + half_h
+        ui_x = (bin_w + cw) / 2.0
+        ui_y = (bin_h + ch) / 2.0
+        x_min = cx - ui_x
+        x_max = cx + ui_x
+        y_min = cy - ui_y
+        y_max = cy + ui_y
 
-        if right <= 0 or left >= grid.width or top <= 0 or bottom >= grid.height:
+        i_lo = int(np.floor((x_min - core_x) / bin_w))
+        i_hi = int(np.ceil((x_max - core_x) / bin_w))
+        j_lo = int(np.floor((y_min - core_y) / bin_h))
+        j_hi = int(np.ceil((y_max - core_y) / bin_h))
+
+        i_lo = max(i_lo, 0)
+        i_hi = min(i_hi, num_bins_x - 1)
+        j_lo = max(j_lo, 0)
+        j_hi = min(j_hi, num_bins_y - 1)
+
+        if i_lo > i_hi or j_lo > j_hi:
             continue
 
-        # 涉及的 bin 范围
-        bin_left = int(math.floor(left / grid.bin_width))
-        bin_right = int(math.floor((right - 1e-9) / grid.bin_width))
-        bin_bottom = int(math.floor(bottom / grid.bin_height))
-        bin_top = int(math.floor((top - 1e-9) / grid.bin_height))
+        gx_i = 0.0
+        gy_i = 0.0
+        for i in range(i_lo, i_hi + 1):
+            bx = bin_centers_x[i]
+            dx = cx - bx  # signed distance
+            abs_dx = abs(dx)
+            # 计算 ox 和 xi_x
+            if bin_w >= cw:
+                li = (bin_w - cw) / 2.0
+                ui = (bin_w + cw) / 2.0
+                const_len = cw
+            else:
+                li = (cw - bin_w) / 2.0
+                ui = (bin_w + cw) / 2.0
+                const_len = bin_w
+            # 重叠长度 ox
+            if abs_dx <= li:
+                ox = const_len
+                xi_x = 0.0
+            elif abs_dx < ui:
+                ox = ui - abs_dx
+                xi_x = -1.0 if dx > 0 else 1.0
+            else:
+                continue  # ox=0
 
-        bin_left = max(0, min(bin_left, grid.num_x - 1))
-        bin_right = max(0, min(bin_right, grid.num_x - 1))
-        bin_bottom = max(0, min(bin_bottom, grid.num_y - 1))
-        bin_top = max(0, min(bin_top, grid.num_y - 1))
-
-        gx, gy = 0.0, 0.0
-        for i in range(bin_left, bin_right + 1):
-            for j in range(bin_bottom, bin_top + 1):
-                if excess[i][j] == 0:
-                    continue
-                b_left = i * grid.bin_width
-                b_right = (i + 1) * grid.bin_width
-                b_bottom = j * grid.bin_height
-                b_top = (j + 1) * grid.bin_height
-
-                # 实际重叠宽度和高度
-                ox = max(0.0, min(right, b_right) - max(left, b_left))
-                oy = max(0.0, min(top, b_top) - max(bottom, b_bottom))
-                if ox == 0 or oy == 0:
-                    continue
-
-                # 计算 Θ_b,i(x) 对 cell.x 的导数 (子梯度)
-                # 分情况：cell 左边界是否在 bin 内，右边界是否在 bin 内
-                d_ox_dx = 0.0
-                # 如果 cell 左边在 bin 内部且右边在 bin 外部 -> cell 向右移动增大重叠
-                if left < b_left and right > b_left and right < b_right:
-                    d_ox_dx = 1.0
-                # 如果 cell 左边在 bin 外部且右边在 bin 内部 -> cell 向右移动减小重叠
-                elif left > b_left and left < b_right and right > b_right:
-                    d_ox_dx = -1.0
-                # 如果 cell 完全覆盖 bin -> 移动不影响重叠
-                elif left <= b_left and right >= b_right:
-                    d_ox_dx = 0.0
-                # 如果 cell 完全在 bin 内部 -> 移动也不影响重叠 (宽度恒定)
-                elif left >= b_left and right <= b_right:
-                    d_ox_dx = 0.0
-                # 在拐点处 (相等) 随机取子梯度 (这里简单取0或±1，论文取随机)
+            for j in range(j_lo, j_hi + 1):
+                by = bin_centers_y[j]
+                dy = cy - by
+                abs_dy = abs(dy)
+                if bin_h >= ch:
+                    li_y = (bin_h - ch) / 2.0
+                    ui_y = (bin_h + ch) / 2.0
+                    const_len_y = ch
                 else:
-                    d_ox_dx = random.uniform(-1.0, 1.0)  # 安全起见
-
-                # 类似计算 Θ_b,i(y) 对 cell.y 的导数
-                d_oy_dy = 0.0
-                if bottom < b_bottom and top > b_bottom and top < b_top:
-                    d_oy_dy = 1.0
-                elif bottom > b_bottom and bottom < b_top and top > b_top:
-                    d_oy_dy = -1.0
-                elif bottom <= b_bottom and top >= b_top:
-                    d_oy_dy = 0.0
-                elif bottom >= b_bottom and top <= b_top:
-                    d_oy_dy = 0.0
+                    li_y = (ch - bin_h) / 2.0
+                    ui_y = (bin_h + ch) / 2.0
+                    const_len_y = bin_h
+                if abs_dy <= li_y:
+                    oy = const_len_y
+                    xi_y = 0.0
+                elif abs_dy < ui_y:
+                    oy = ui_y - abs_dy
+                    xi_y = -1.0 if dy > 0 else 1.0
                 else:
-                    d_oy_dy = random.uniform(-1.0, 1.0)
+                    continue
 
-                # 密度 D_b = ox * oy，对 x 导数 = d_ox_dx * oy
-                dD_dx = d_ox_dx * oy
-                dD_dy = ox * d_oy_dy
+                overflow_b = density_overflow[i, j]
+                if overflow_b > 0:
+                    # 注意：论文中梯度为 2*λ*overflow*∂D/∂x
+                    gx_i += 2.0 * lambda_val * overflow_b * (xi_x * oy)
+                    gy_i += 2.0 * lambda_val * overflow_b * (xi_y * ox)
 
-                # 惩罚项为 (D_b - target)^2 对 D_b 的导数为 2*(D_b - target)
-                coef = 2.0 * excess[i][j]
-                gx += coef * dD_dx
-                gy += coef * dD_dy
+        gx[idx] = gx_i
+        gy[idx] = gy_i
 
-        grad[cell.name][0] = gx
-        grad[cell.name][1] = gy
+    return gx, gy
 
-    return grad
+
+def density_gradient(circuit, bin_grid, lambda_val):
+    """
+    计算 λ * ∂(penalty)/∂x_i 和 ∂(penalty)/∂y_i。
+    返回 gx, gy (numpy arrays)。
+    """
+    from objective.density import compute_density_map
+
+    # 先计算密度图和溢出量
+    density_map = compute_density_map(circuit, bin_grid)
+    cap = circuit.target_density * bin_grid.bin_area
+    overflow = np.maximum(density_map - cap, 0.0)
+
+    # 提取 cell 数据
+    mov = circuit.movable_cells
+    n = len(mov)
+    cell_xs = np.array([c.x for c in mov], dtype=np.float64)
+    cell_ys = np.array([c.y for c in mov], dtype=np.float64)
+    cell_ws = np.array([c.width for c in mov], dtype=np.float64)
+    cell_hs = np.array([c.height for c in mov], dtype=np.float64)
+
+    gx, gy = compute_density_gradient_numba(
+        cell_xs, cell_ys, cell_ws, cell_hs,
+        bin_grid.bin_centers_x, bin_grid.bin_centers_y,
+        bin_grid.bin_width, bin_grid.bin_height,
+        bin_grid.num_bins_x, bin_grid.num_bins_y,
+        bin_grid.core_x, bin_grid.core_y,
+        overflow, lambda_val
+    )
+
+    return gx, gy
