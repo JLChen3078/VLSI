@@ -1,81 +1,76 @@
-# initializer.py
+# placement/initializer.py
 import numpy as np
+from scipy.sparse import lil_matrix, csr_matrix
+from scipy.sparse.linalg import spsolve
 
 def quadratic_initialize_nodes(nodes, circuit, eps=1e-4):
     """
-    使用无约束二次规划初始化粗层节点的位置。
-    基于所有引脚对的平方距离之和（即星型模型），并加入正则项保证正定。
-    终端（固定单元）的位置保持不变，作为固定点。
-    
-    参数:
-        nodes: list of ClusterNode，粗层节点列表
-        circuit: Circuit 对象，包含所有网和终端
-        eps: 正则项系数，将节点拉向芯片中心
+    使用无约束二次规划初始化粗层节点位置，采用稀疏矩阵加速。
+    nodes: list of ClusterNode
     """
     terminals = circuit.terminals
     node_list = nodes
     n_nodes = len(node_list)
-    node_index = {node.name: i for i, node in enumerate(node_list)}
     
+    # 使用 node.id 作为键
+    node_index = {node.id: i for i, node in enumerate(node_list)}
+    # 建立 cell.name -> node.id 映射
+    cell_to_node = {}
+    for node in node_list:
+        for cell in node.cells:
+            cell_to_node[cell.name] = node.id
+
     term_index = {cell.name: i for i, cell in enumerate(terminals)}
-    
-    center_x = circuit.width / 2.0
-    center_y = circuit.height / 2.0
-    
-    # 构建线性系统 L * x = b_x, L * y = b_y
-    L = np.zeros((n_nodes, n_nodes))
-    b_x = np.zeros(n_nodes)
-    b_y = np.zeros(n_nodes)
-    
+    center_x = circuit.core_x + circuit.core_width / 2.0
+    center_y = circuit.core_y + circuit.core_height / 2.0
+
+    L = lil_matrix((n_nodes, n_nodes), dtype=np.float64)
+    b_x = np.zeros(n_nodes, dtype=np.float64)
+    b_y = np.zeros(n_nodes, dtype=np.float64)
+
     for net in circuit.nets.values():
         node_indices = []
         term_coords_x = []
         term_coords_y = []
         for cell, _, _ in net.pins:
-            if cell.name in node_index:
-                node_indices.append(node_index[cell.name])
+            node_id = cell_to_node.get(cell.name)
+            if node_id is not None:
+                node_indices.append(node_index[node_id])
             elif cell.name in term_index:
                 term = terminals[term_index[cell.name]]
                 term_coords_x.append(term.x)
                 term_coords_y.append(term.y)
-            # 忽略其他未识别的单元（不应出现）
-        
-        p = len(node_indices)   # 该网中可移动节点的数量
-        q = len(term_coords_x)  # 该网中终端的数量
+        p = len(node_indices)
+        q = len(term_coords_x)
         total = p + q
         if total <= 1:
             continue
-        
-        # 对每个节点变量，贡献系数：
-        # 对角线： (total - 1)
-        # 非对角线（节点-节点）： -1
-        # 节点-终端交叉项： -1 * 终端坐标，作为常数项移到右侧
+
         for idx in node_indices:
             L[idx, idx] += (total - 1)
             for jdx in node_indices:
                 if idx != jdx:
                     L[idx, jdx] -= 1
             for tx in term_coords_x:
-                b_x[idx] += tx   # 因为右侧为 Σ 终端坐标 (乘2被合并)
+                b_x[idx] += tx
             for ty in term_coords_y:
                 b_y[idx] += ty
-    
-    # 添加正则项：eps * I，并将右侧加上 eps * 中心坐标
+
+    # 正则项
     for i in range(n_nodes):
         L[i, i] += eps
         b_x[i] += eps * center_x
         b_y[i] += eps * center_y
-    
-    # 求解线性系统
+
+    L_csr = L.tocsr()
     try:
-        x_sol = np.linalg.solve(L, b_x)
-        y_sol = np.linalg.solve(L, b_y)
-    except np.linalg.LinAlgError:
-        # 若奇异，使用最小二乘
-        x_sol = np.linalg.lstsq(L, b_x, rcond=None)[0]
-        y_sol = np.linalg.lstsq(L, b_y, rcond=None)[0]
-    
-    # 将结果写入节点，并施加边界
+        x_sol = spsolve(L_csr, b_x)
+        y_sol = spsolve(L_csr, b_y)
+    except Exception:
+        L_dense = L.toarray()
+        x_sol = np.linalg.lstsq(L_dense, b_x, rcond=None)[0]
+        y_sol = np.linalg.lstsq(L_dense, b_y, rcond=None)[0]
+
     for i, node in enumerate(node_list):
-        node.x = max(0.0, min(circuit.width, x_sol[i]))
-        node.y = max(0.0, min(circuit.height, y_sol[i]))
+        node.x = np.clip(x_sol[i], circuit.core_x, circuit.core_x + circuit.core_width)
+        node.y = np.clip(y_sol[i], circuit.core_y, circuit.core_y + circuit.core_height)

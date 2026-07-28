@@ -1,91 +1,126 @@
-import math
+# objective/density.py
+"""
+基于 BinGrid 的密度与溢出率计算（Numba 加速版）。
+"""
+import numpy as np
+from numba import njit, prange
 
-class DensityGrid:
-    def __init__(self, width, height, num_x=None, num_y=None, bin_size=None, target_density=0.8):
-        """
-        可以通过 num_x, num_y 或 bin_size 指定网格划分。
-        如果同时指定，优先使用 num_x, num_y。
-        """
-        self.width = width
-        self.height = height
-        self.target_density = target_density
+@njit(parallel=True,cache=True, fastmath=True)
+def compute_density_numba(cell_xs, cell_ys, cell_ws, cell_hs,
+                          bin_centers_x, bin_centers_y,
+                          bin_w, bin_h, num_bins_x, num_bins_y,
+                          core_x, core_y):
+    """
+    纯 Numba 加速的密度计算核心。
+    返回 density_map (num_bins_x, num_bins_y)
+    """
+    density = np.zeros((num_bins_x, num_bins_y), dtype=np.float64)
+    n_cells = len(cell_xs)
 
-        if num_x is not None and num_y is not None:
-            self.num_x = num_x
-            self.num_y = num_y
-            self.bin_size = min(width / num_x, height / num_y)  # 但实际每个格子可能不是正方形，为了简单我们允许长宽不同
-            # 但为了与原有代码兼容，我们仍使用 bin_size，但实际计算时用每个格子的实际面积
-            self.bin_width = width / num_x
-            self.bin_height = height / num_y
-        elif bin_size is not None:
-            self.bin_size = bin_size
-            self.bin_width = bin_size
-            self.bin_height = bin_size
-            self.num_x = max(1, math.ceil(width / bin_size))
-            self.num_y = max(1, math.ceil(height / bin_size))
-        else:
-            raise ValueError("Either (num_x,num_y) or bin_size must be provided")
+    for idx in prange(n_cells):
+        cx = cell_xs[idx]
+        cy = cell_ys[idx]
+        cw = cell_ws[idx]
+        ch = cell_hs[idx]
 
-        self.bin_area = self.bin_width * self.bin_height
-        self.density = [[0.0 for _ in range(self.num_y)] for _ in range(self.num_x)]
+        # 计算可能重叠的 bin 索引范围（同 get_bin_range_for_cell）
+        ui_x = (bin_w + cw) / 2.0
+        ui_y = (bin_h + ch) / 2.0
+        x_min = cx - ui_x
+        x_max = cx + ui_x
+        y_min = cy - ui_y
+        y_max = cy + ui_y
 
-    def clear(self):
-        for i in range(self.num_x):
-            for j in range(self.num_y):
-                self.density[i][j] = 0.0
+        i_lo = int(np.floor((x_min - core_x) / bin_w))
+        i_hi = int(np.ceil((x_max - core_x) / bin_w))
+        j_lo = int(np.floor((y_min - core_y) / bin_h))
+        j_hi = int(np.ceil((y_max - core_y) / bin_h))
 
-    def add_cell(self, cell):
-        cx, cy = cell.x, cell.y
-        half_w = cell.width / 2.0
-        half_h = cell.height / 2.0
-        left = cx - half_w
-        right = cx + half_w
-        bottom = cy - half_h
-        top = cy + half_h
+        i_lo = max(i_lo, 0)
+        i_hi = min(i_hi, num_bins_x - 1)
+        j_lo = max(j_lo, 0)
+        j_hi = min(j_hi, num_bins_y - 1)
 
-        if right <= 0 or left >= self.width or top <= 0 or bottom >= self.height:
-            return
+        if i_lo > i_hi or j_lo > j_hi:
+            continue
 
-        # 计算涉及的 bin 索引，注意使用 bin_width 和 bin_height
-        bin_left = int(math.floor(left / self.bin_width))
-        bin_right = int(math.floor((right - 1e-9) / self.bin_width))
-        bin_bottom = int(math.floor(bottom / self.bin_height))
-        bin_top = int(math.floor((top - 1e-9) / self.bin_height))
+        # 遍历候选 bin
+        for i in range(i_lo, i_hi + 1):
+            bx = bin_centers_x[i]
+            dx = abs(cx - bx)
+            # 计算 x 方向重叠长度（内联式(9)-(10)）
+            if bin_w >= cw:
+                li = (bin_w - cw) / 2.0
+                ui = (bin_w + cw) / 2.0
+                const_len = cw
+            else:
+                li = (cw - bin_w) / 2.0
+                ui = (bin_w + cw) / 2.0
+                const_len = bin_w
+            if dx <= li:
+                ox = const_len
+            elif dx < ui:
+                ox = ui - dx
+            else:
+                continue  # ox=0，跳过
 
-        bin_left = max(0, min(bin_left, self.num_x - 1))
-        bin_right = max(0, min(bin_right, self.num_x - 1))
-        bin_bottom = max(0, min(bin_bottom, self.num_y - 1))
-        bin_top = max(0, min(bin_top, self.num_y - 1))
+            for j in range(j_lo, j_hi + 1):
+                by = bin_centers_y[j]
+                dy = abs(cy - by)
+                if bin_h >= ch:
+                    li_y = (bin_h - ch) / 2.0
+                    ui_y = (bin_h + ch) / 2.0
+                    const_len_y = ch
+                else:
+                    li_y = (ch - bin_h) / 2.0
+                    ui_y = (bin_h + ch) / 2.0
+                    const_len_y = bin_h
+                if dy <= li_y:
+                    oy = const_len_y
+                elif dy < ui_y:
+                    oy = ui_y - dy
+                else:
+                    continue
+                density[i, j] += ox * oy
 
-        for i in range(bin_left, bin_right + 1):
-            for j in range(bin_bottom, bin_top + 1):
-                b_left = i * self.bin_width
-                b_right = (i + 1) * self.bin_width
-                b_bottom = j * self.bin_height
-                b_top = (j + 1) * self.bin_height
+    return density
 
-                ox = max(0.0, min(right, b_right) - max(left, b_left))
-                oy = max(0.0, min(top, b_top) - max(bottom, b_bottom))
-                self.density[i][j] += ox * oy
 
-    def density_value(self, i, j):
-        return self.density[i][j] / self.bin_area
+def compute_density_map(circuit, bin_grid):
+    """
+    使用 BinGrid 计算所有 bin 的密度矩阵 D_b。
+    结果存入 bin_grid.density_map 并返回。
+    """
+    bin_grid.clear_density()
 
-    def overflow_penalty(self):
-        penalty = 0.0
-        target = self.target_density * self.bin_area
-        for i in range(self.num_x):
-            for j in range(self.num_y):
-                excess = self.density[i][j] - target
-                if excess > 0:
-                    penalty += excess * excess
-        return penalty
+    # 提取所有可移动单元的几何信息为 NumPy 数组
+    mov = circuit.movable_cells
+    n = len(mov)
+    cell_xs = np.array([c.x for c in mov], dtype=np.float64)
+    cell_ys = np.array([c.y for c in mov], dtype=np.float64)
+    cell_ws = np.array([c.width for c in mov], dtype=np.float64)
+    cell_hs = np.array([c.height for c in mov], dtype=np.float64)
 
-    def overflow_ratio(self, total_cell_area):
-        excess_sum = 0.0
-        target = self.target_density * self.bin_area
-        for i in range(self.num_x):
-            for j in range(self.num_y):
-                if self.density[i][j] > target:
-                    excess_sum += self.density[i][j] - target
-        return excess_sum / total_cell_area if total_cell_area > 0 else 0.0
+    # 调用 Numba 函数
+    density = compute_density_numba(
+        cell_xs, cell_ys, cell_ws, cell_hs,
+        bin_grid.bin_centers_x, bin_grid.bin_centers_y,
+        bin_grid.bin_width, bin_grid.bin_height,
+        bin_grid.num_bins_x, bin_grid.num_bins_y,
+        bin_grid.core_x, bin_grid.core_y
+    )
+
+    # 将结果写入 bin_grid.density_map
+    bin_grid.density_map[:] = density
+    return density
+
+
+def compute_overflow_ratio(circuit, bin_grid):
+    """计算溢出率 OFR = sum(max(0, D_b - cap)) / total_movable_area"""
+    density_map = compute_density_map(circuit, bin_grid)
+    cap = circuit.target_density * bin_grid.bin_area
+    excess = density_map - cap
+    excess = np.maximum(excess, 0.0)
+    total_excess = np.sum(excess)
+    total_area = circuit.total_movable_area
+    return total_excess / total_area if total_area > 0 else 0.0

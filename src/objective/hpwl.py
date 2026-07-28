@@ -1,3 +1,9 @@
+# hpwl.py
+"""
+精确计算 HPWL（即 l1‑norm 线长）。
+直接使用极值差，因为式 (3) 等价于极值差。
+"""
+
 def net_hpwl(net):
     if net.num_pins <= 1:
         return 0.0
